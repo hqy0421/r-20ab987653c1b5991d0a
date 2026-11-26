@@ -124,20 +124,34 @@ func detectSQLiteBaseline(ctx context.Context, db *sql.DB, latest int) (int, err
 	if err != nil {
 		return 0, err
 	}
+	var hasPriority, hasFailureClass bool
 	for rows.Next() {
 		var cid int
 		var name, ctype string
 		var notNull, pk int
 		var dfltValue any // column default; NULL when absent
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
 			return 0, err
 		}
-		if name == "priority" {
-			return latest, nil
+		switch name {
+		case "priority":
+			hasPriority = true
+		case "failure_class":
+			hasFailureClass = true
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return 0, err
+	}
+	_ = rows.Close()
+	if hasFailureClass {
+		return latest, nil
+	}
+	if hasPriority {
+		// Schema through migration 0005; migration 0006 adds failure_class.
+		return 5, nil
 	}
 	return 1, nil
 }
@@ -241,14 +255,15 @@ type sqliteExecer interface {
 }
 
 const sqliteInsertSQL = `INSERT INTO shoebox_messages
-	(id, queue, payload, attempts, max_retries, created_at, scheduled_at, priority, dedupe_key, metadata, error, dead_at, status)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	(id, queue, payload, attempts, max_retries, created_at, scheduled_at, priority, dedupe_key, metadata, error, dead_at, status, failure_class)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 func sqliteEnqueueArgs(queue string, msg Message) ([]any, error) {
 	meta, err := json.Marshal(msg.Metadata)
 	if err != nil {
 		return nil, fmt.Errorf("shoebox/sqlite: marshal metadata: %w", err)
 	}
+	msg.NormalizeClass()
 	if msg.CreatedAt.IsZero() {
 		msg.CreatedAt = time.Now()
 	}
@@ -268,7 +283,7 @@ func sqliteEnqueueArgs(queue string, msg Message) ([]any, error) {
 		msg.CreatedAt.Format(time.RFC3339Nano),
 		msg.ScheduledAt.Format(time.RFC3339Nano),
 		msg.Priority, msg.DedupeKey, string(meta), msg.Error,
-		tsOrEmpty(msg.DeadAt), status,
+		tsOrEmpty(msg.DeadAt), status, string(msg.FailureClass),
 	}, nil
 }
 
@@ -297,7 +312,7 @@ func (s *SQLite) Dequeue(ctx context.Context, queue string, limit int) ([]Messag
 	now := time.Now().Format(time.RFC3339Nano)
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
+		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
 		 FROM shoebox_messages
 		 WHERE queue = ? AND status = 'pending' AND scheduled_at <= ?
 		 ORDER BY priority DESC, created_at ASC
@@ -460,9 +475,9 @@ func (s *SQLite) DeadLetter(ctx context.Context, queue string, msg Message, hand
 		return fmt.Errorf("shoebox/sqlite: dead-letter enqueue: %w", err)
 	}
 	result, err := tx.ExecContext(ctx,
-		`UPDATE shoebox_messages SET status = 'dead', error = ?, dead_at = ?
+		`UPDATE shoebox_messages SET status = 'dead', error = ?, dead_at = ?, failure_class = ?
 		 WHERE id = ? AND queue = ? AND status = 'processing'`,
-		dead.Error, dead.DeadAt.Format(time.RFC3339Nano), msg.ID, queue)
+		dead.Error, dead.DeadAt.Format(time.RFC3339Nano), string(dead.FailureClass), msg.ID, queue)
 	if err != nil {
 		return fmt.Errorf("shoebox/sqlite: dead-letter update: %w", err)
 	}
@@ -483,17 +498,32 @@ func (s *SQLite) DeadLetter(ctx context.Context, queue string, msg Message, hand
 
 // Replay moves a DLQ message back to its source queue in one transaction.
 func (s *SQLite) Replay(ctx context.Context, queue, msgID string) error {
+	return s.replayClassified(ctx, queue, msgID, "")
+}
+
+// replayClassified is Replay with an optional failure_class predicate. A
+// non-empty requiredClass makes the candidate check and the move one atomic
+// conditional transition: if the DLQ row no longer exists or no longer
+// carries requiredClass, ErrEmpty is returned and nothing is modified.
+func (s *SQLite) replayClassified(ctx context.Context, queue, msgID string, requiredClass FailureClass) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("shoebox/sqlite: replay begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRowContext(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
-		 FROM shoebox_messages
-		 WHERE id = ? AND queue = ? AND status = 'dead'`,
-		msgID, queue+".dlq")
+	query := `SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
+			 FROM shoebox_messages
+			 WHERE id = ? AND queue = ? AND status = 'dead'`
+	args := []any{msgID, queue + ".dlq"}
+	if requiredClass != "" {
+		values := ClassMatchValues(requiredClass)
+		query += ` AND failure_class IN (` + sqlitePlaceholders(len(values)) + `)`
+		for _, v := range values {
+			args = append(args, v)
+		}
+	}
+	row := tx.QueryRowContext(ctx, query, args...)
 	msg, err := scanMessage(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -504,9 +534,16 @@ func (s *SQLite) Replay(ctx context.Context, queue, msgID string) error {
 	msg.Queue = queue + ".dlq"
 	msg = replayMessage(queue, msg, time.Now().UTC())
 
-	result, err := tx.ExecContext(ctx,
-		`DELETE FROM shoebox_messages WHERE id = ? AND queue = ? AND status = 'dead'`,
-		msgID, queue+".dlq")
+	deleteSQL := `DELETE FROM shoebox_messages WHERE id = ? AND queue = ? AND status = 'dead'`
+	deleteArgs := []any{msgID, queue + ".dlq"}
+	if requiredClass != "" {
+		values := ClassMatchValues(requiredClass)
+		deleteSQL += ` AND failure_class IN (` + sqlitePlaceholders(len(values)) + `)`
+		for _, v := range values {
+			deleteArgs = append(deleteArgs, v)
+		}
+	}
+	result, err := tx.ExecContext(ctx, deleteSQL, deleteArgs...)
 	if err != nil {
 		return fmt.Errorf("shoebox/sqlite: replay delete: %w", err)
 	}
@@ -528,11 +565,96 @@ func (s *SQLite) Replay(ctx context.Context, queue, msgID string) error {
 	return tx.Commit()
 }
 
+// sqlitePlaceholders returns n "?" placeholders joined by commas.
+func sqlitePlaceholders(n int) string {
+	if n <= 0 {
+		return "?"
+	}
+	return strings.TrimRight(strings.Repeat("?,", n), ",")
+}
+
+// ReplayByFailureClass runs one class-filtered recovery round. Candidate IDs
+// are selected with the class predicate and each check-and-move commits in
+// its own transaction, so a failed replay rolls back without deleting its
+// DLQ record while earlier successes stay committed.
+func (s *SQLite) ReplayByFailureClass(ctx context.Context, queue string, class any, limitOpt ...int) (ReplayReport, error) {
+	limit := 0
+	if len(limitOpt) > 0 {
+		limit = limitOpt[0]
+	}
+	filter := coerceClass(class)
+	report := ReplayReport{Queue: queue, FailureClass: filter}
+
+	query := `SELECT id FROM shoebox_messages
+		 WHERE queue = ? AND status = 'dead'`
+	args := []any{queue + ".dlq"}
+	if filter != "" {
+		values := ClassMatchValues(filter)
+		query += ` AND failure_class IN (` + sqlitePlaceholders(len(values)) + `)`
+		for _, v := range values {
+			args = append(args, v)
+		}
+	}
+	query += ` ORDER BY dead_at DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return report, fmt.Errorf("shoebox/sqlite: replay-by-class query: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return report, fmt.Errorf("shoebox/sqlite: replay-by-class scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return report, fmt.Errorf("shoebox/sqlite: replay-by-class rows: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, id := range ids {
+		report.Total++
+		// Pass the filter (empty means "all classes"); replayClassified
+		// normalizes non-empty values itself.
+		if err := s.replayClassified(ctx, queue, id, filter); err != nil {
+			report.addFailed(ReplayFailure{
+				ID: id, Queue: queue, FailureClass: filter, Err: err,
+			})
+			continue
+		}
+		report.addReplayed(ReplaySource{ID: id, OriginalQueue: queue, FailureClass: filter})
+	}
+	return report, nil
+}
+
+// ReplayIDs replays the explicit DLQ IDs in individual transactions and
+// reports per-ID outcomes. Missing/concurrently-moved IDs are reported as
+// failures wrapping ErrEmpty.
+func (s *SQLite) ReplayIDs(ctx context.Context, queue string, ids []string) (ReplayReport, error) {
+	report := ReplayReport{Queue: queue}
+	for _, id := range ids {
+		report.Total++
+		if err := s.Replay(ctx, queue, id); err != nil {
+			report.addFailed(ReplayFailure{ID: id, Queue: queue, Err: err})
+			continue
+		}
+		report.addReplayed(ReplaySource{ID: id, OriginalQueue: queue})
+	}
+	return report, nil
+}
+
 // List returns up to `limit` dead messages from a queue (DLQ inspection).
 // The queue name should be the shadow queue name (e.g. "orders.dlq").
 func (s *SQLite) List(ctx context.Context, queue string, limit int) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
+		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
 		 FROM shoebox_messages
 		 WHERE queue = ? AND status = 'dead'
 		 ORDER BY dead_at DESC
@@ -626,7 +748,7 @@ func scanMessage(rs interface {
 	if err := rs.Scan(
 		&m.ID, &m.Payload, &m.Attempts, &m.MaxRetries,
 		&createdAt, &scheduledAt, &m.DedupeKey, &metaStr, &errStr, &deadAtStr,
-		&m.Priority,
+		&m.Priority, &m.FailureClass,
 	); err != nil {
 		return m, err
 	}
@@ -652,6 +774,9 @@ func scanMessage(rs interface {
 			return m, fmt.Errorf("parse dead_at %q: %w", deadAtStr, err)
 		}
 	}
+	// Backfill/normalise legacy and unclassified rows to Unknown and sync
+	// the compatibility alias fields.
+	m.NormalizeClass()
 	return m, nil
 }
 

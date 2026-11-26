@@ -6,7 +6,9 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +27,24 @@ type Options struct {
 	DurableDedupe    bool
 	AckBatchSize     int
 	AckFlushInterval time.Duration
+
+	// Classifier optionally assigns a storage.FailureClass to a handler error
+	// before the message is dead-lettered. Classification advertised by the
+	// error itself (sentinels, markers, provider methods) still takes
+	// precedence inside storage; the hook is the fallback for errors the
+	// handler does not wrap. ErrorClassifier and ClassifyError are aliases.
+	//
+	// The fields are intentionally `any` so callers may supply either
+	// func(error) storage.FailureClass or func(error) string; both are coerced
+	// by the constructor.
+	Classifier      any
+	ErrorClassifier any
+	ClassifyError   any
 }
+
+// ErrorClassifier maps a handler error to a dead-letter failure class. Return
+// "" to let built-in extraction/the message value decide.
+type ErrorClassifier func(error) storage.FailureClass
 
 // DedupeMetrics receives optional deduplication instrumentation from the
 // public metrics layer without coupling the broker to a metrics dependency.
@@ -100,6 +119,10 @@ type Broker struct {
 	drainDone     map[string]chan struct{}
 	scheduleStore storage.ScheduleStore
 	qDrainingMu   sync.Mutex
+
+	// classifier is the optional error-to-failure-class hook used before
+	// dead-lettering.
+	classifier ErrorClassifier
 }
 
 // New constructs a Broker.
@@ -124,6 +147,7 @@ func New(opts Options) *Broker {
 		store:            opts.Storage,
 		concurrency:      opts.Concurrency,
 		logger:           opts.Logger,
+		classifier:       firstClassifier(opts.Classifier, opts.ErrorClassifier, opts.ClassifyError),
 		handlers:         make(map[string]*handler),
 		dispatchC:        make(map[string]chan struct{}),
 		dispatching:      make(map[string]bool),
@@ -646,13 +670,105 @@ func (b *Broker) handlerCtx(h *handler) (context.Context, context.CancelFunc) {
 	return context.WithCancel(parent)
 }
 
+// firstClassifier returns the first non-nil classifier option, coerced to the
+// canonical func shape. It accepts func(error) storage.FailureClass,
+// func(error) string, func(error) any, and other single-string-returning
+// func(error) T shapes.
+func firstClassifier(opts ...any) ErrorClassifier {
+	for _, c := range opts {
+		if c == nil {
+			continue
+		}
+		if fn := coerceClassifier(c); fn != nil {
+			return fn
+		}
+	}
+	return nil
+}
+
+// coerceClassifier normalizes the many caller-facing classifier signatures to
+// ErrorClassifier. It returns nil when v is not a one-argument function
+// accepting error and returning a class-like value.
+func coerceClassifier(v any) ErrorClassifier {
+	switch fn := v.(type) {
+	case ErrorClassifier:
+		return fn
+	case func(error) storage.FailureClass:
+		return fn
+	case func(error) string:
+		return func(err error) storage.FailureClass {
+			return storage.FailureClass(fn(err))
+		}
+	case func(error) any:
+		return func(err error) storage.FailureClass {
+			return classifierResultToClass(fn(err))
+		}
+	}
+	// Reflection fallback for named func types and unusual string-like returns.
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Func || rv.Type().NumIn() != 1 ||
+		!rv.Type().In(0).Implements(reflect.TypeOf((*error)(nil)).Elem()) {
+		return nil
+	}
+	if rv.Type().NumOut() != 1 {
+		return nil
+	}
+	return func(err error) storage.FailureClass {
+		out := rv.Call([]reflect.Value{reflect.ValueOf(err)})
+		if len(out) != 1 {
+			return ""
+		}
+		val := out[0]
+		if !val.IsValid() || (val.Kind() == reflect.Interface && val.IsNil()) {
+			return ""
+		}
+		return classifierResultToClass(val.Interface())
+	}
+}
+
+// classifierResultToClass converts a classifier return value to a
+// FailureClass using the storage layer's permissive coercion.
+func classifierResultToClass(v any) storage.FailureClass {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case storage.FailureClass:
+		return x
+	case string:
+		return storage.FailureClass(x)
+	case fmt.Stringer:
+		return storage.FailureClass(x.String())
+	default:
+		return storage.FailureClass(fmt.Sprintf("%v", x))
+	}
+}
+
 // toDeadLetter atomically moves a failed message to the {queue}.dlq shadow
 // queue and records the dead counter.
 func (b *Broker) toDeadLetter(queue string, msg storage.Message, handlerErr error) {
+	// Give the configured classifier hook a chance to pre-mark the message.
+	// Classification advertised directly by handlerErr still wins inside
+	// storage.ResolveFailureClass.
+	if b.classifier != nil && handlerErr != nil {
+		if c := safeClassify(b.classifier, handlerErr); c != "" {
+			msg.FailureClass = c
+		}
+	}
 	if err := b.store.DeadLetter(b.storeCtx(), queue, msg, handlerErr); err != nil {
 		b.logger.ErrorContext(b.storeCtx(), "shoebox: dead-letter transition failed",
 			slog.String("queue", queue), slog.String("id", msg.ID), slog.Any("err", err))
 	}
+}
+
+// safeClassify invokes a classifier while containing panics: a misbehaving
+// classifier must not kill a dispatch worker before dead-lettering.
+func safeClassify(classifier ErrorClassifier, err error) (class storage.FailureClass) {
+	defer func() {
+		if recover() != nil {
+			class = ""
+		}
+	}()
+	return classifier(err)
 }
 
 // Shutdown drains the queues and stops the dispatchers.

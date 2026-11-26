@@ -53,7 +53,10 @@ func HandleTaskWithCodec[T any](q *Queue, queue string, codec TaskCodec[T], hand
 		}
 		var task T
 		if err := codec.Unmarshal(msg.Payload, &task); err != nil {
-			return err
+			// A payload that cannot decode is invalid input: replaying it
+			// without a payload fix cannot succeed, so label it for retention
+			// during transient-dependency recovery rounds.
+			return WithFailureClass(err, FailureClassInvalidInput)
 		}
 		return handler(ctx, task)
 	}, opts...)

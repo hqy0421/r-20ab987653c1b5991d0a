@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -353,8 +354,8 @@ func enqueuePostgresAtomic(
 }
 
 const postgresInsertStatement = `INSERT INTO shoebox_messages
-	(id, queue, payload, attempts, max_retries, created_at, scheduled_at, priority, dedupe_key, metadata, error, dead_at, status)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+	(id, queue, payload, attempts, max_retries, created_at, scheduled_at, priority, dedupe_key, metadata, error, dead_at, status, failure_class)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
 
 const postgresDedupeInsertStatement = postgresInsertStatement + `
 	ON CONFLICT (queue, dedupe_key)
@@ -389,6 +390,7 @@ func postgresEnqueueArgs(queue string, msg Message) ([]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shoebox/postgres: marshal metadata: %w", err)
 	}
+	msg.NormalizeClass()
 	if msg.CreatedAt.IsZero() {
 		msg.CreatedAt = time.Now()
 	}
@@ -409,7 +411,7 @@ func postgresEnqueueArgs(queue string, msg Message) ([]any, error) {
 	}
 	return []any{
 		msg.ID, queue, payload, msg.Attempts, msg.MaxRetries,
-		msg.CreatedAt, msg.ScheduledAt, msg.Priority, msg.DedupeKey, meta, msg.Error, deadAt, status,
+		msg.CreatedAt, msg.ScheduledAt, msg.Priority, msg.DedupeKey, meta, msg.Error, deadAt, status, string(msg.FailureClass),
 	}, nil
 }
 
@@ -425,7 +427,7 @@ func (p *Postgres) Dequeue(ctx context.Context, queue string, limit int) ([]Mess
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
+		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
 		 FROM shoebox_messages
 		 WHERE queue = $1 AND status = 'pending' AND scheduled_at <= now()
 		 ORDER BY priority DESC, created_at ASC
@@ -571,9 +573,9 @@ func (p *Postgres) DeadLetter(ctx context.Context, queue string, msg Message, ha
 		return fmt.Errorf("shoebox/postgres: dead-letter enqueue: %w", err)
 	}
 	tag, err := tx.Exec(ctx,
-		`UPDATE shoebox_messages SET status = 'dead', error = $1, dead_at = $2
+		`UPDATE shoebox_messages SET status = 'dead', error = $1, dead_at = $2, failure_class = $5
 		 WHERE id = $3 AND queue = $4 AND status = 'processing'`,
-		dead.Error, dead.DeadAt, msg.ID, queue)
+		dead.Error, dead.DeadAt, msg.ID, queue, string(dead.FailureClass))
 	if err != nil {
 		return fmt.Errorf("shoebox/postgres: dead-letter update: %w", err)
 	}
@@ -592,18 +594,33 @@ func (p *Postgres) DeadLetter(ctx context.Context, queue string, msg Message, ha
 
 // Replay moves a DLQ message back to its source queue in one transaction.
 func (p *Postgres) Replay(ctx context.Context, queue, msgID string) error {
+	return p.replayClassified(ctx, queue, msgID, "")
+}
+
+// replayClassified is Replay with an optional failure_class predicate. The
+// row lock, candidate check, delete, and re-enqueue happen in one
+// transaction; a non-matching or concurrently moved candidate returns
+// ErrEmpty without modifying anything.
+func (p *Postgres) replayClassified(ctx context.Context, queue, msgID string, requiredClass FailureClass) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("shoebox/postgres: replay begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	row := tx.QueryRow(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
+	query := `SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
 		 FROM shoebox_messages
-		 WHERE id = $1 AND queue = $2 AND status = 'dead'
-		 FOR UPDATE`,
-		msgID, queue+".dlq")
+		 WHERE id = $1 AND queue = $2 AND status = 'dead'`
+	args := []any{msgID, queue + ".dlq"}
+	if requiredClass != "" {
+		values := ClassMatchValues(requiredClass)
+		query += ` AND failure_class IN (` + postgresPlaceholders(len(args)+1, len(values)) + `)`
+		for _, v := range values {
+			args = append(args, v)
+		}
+	}
+	query += ` FOR UPDATE`
+	row := tx.QueryRow(ctx, query, args...)
 	msg, err := scanPostgresMessage(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -614,9 +631,16 @@ func (p *Postgres) Replay(ctx context.Context, queue, msgID string) error {
 	msg.Queue = queue + ".dlq"
 	msg = replayMessage(queue, msg, time.Now().UTC())
 
-	tag, err := tx.Exec(ctx,
-		`DELETE FROM shoebox_messages WHERE id = $1 AND queue = $2 AND status = 'dead'`,
-		msgID, queue+".dlq")
+	deleteSQL := `DELETE FROM shoebox_messages WHERE id = $1 AND queue = $2 AND status = 'dead'`
+	deleteArgs := []any{msgID, queue + ".dlq"}
+	if requiredClass != "" {
+		values := ClassMatchValues(requiredClass)
+		deleteSQL += ` AND failure_class IN (` + postgresPlaceholders(len(deleteArgs)+1, len(values)) + `)`
+		for _, v := range values {
+			deleteArgs = append(deleteArgs, v)
+		}
+	}
+	tag, err := tx.Exec(ctx, deleteSQL, deleteArgs...)
 	if err != nil {
 		return fmt.Errorf("shoebox/postgres: replay delete: %w", err)
 	}
@@ -636,10 +660,93 @@ func (p *Postgres) Replay(ctx context.Context, queue, msgID string) error {
 	return tx.Commit(ctx)
 }
 
+// ReplayByFailureClass runs one class-filtered recovery round. Each
+// check-and-move commits independently, so a failed replay rolls back without
+// deleting its DLQ record while earlier successes stay committed.
+func (p *Postgres) ReplayByFailureClass(ctx context.Context, queue string, class any, limitOpt ...int) (ReplayReport, error) {
+	limit := 0
+	if len(limitOpt) > 0 {
+		limit = limitOpt[0]
+	}
+	filter := coerceClass(class)
+	report := ReplayReport{Queue: queue, FailureClass: filter}
+
+	query := `SELECT id FROM shoebox_messages
+		 WHERE queue = $1 AND status = 'dead'`
+	args := []any{queue + ".dlq"}
+	if filter != "" {
+		values := ClassMatchValues(filter)
+		query += ` AND failure_class IN (` + postgresPlaceholders(len(args)+1, len(values)) + `)`
+		for _, v := range values {
+			args = append(args, v)
+		}
+	}
+	query += ` ORDER BY dead_at DESC`
+	if limit > 0 {
+		query += ` LIMIT $` + strconv.Itoa(len(args)+1)
+		args = append(args, limit)
+	}
+	rows, err := p.pool.Query(ctx, query, args...)
+	if err != nil {
+		return report, fmt.Errorf("shoebox/postgres: replay-by-class query: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return report, fmt.Errorf("shoebox/postgres: replay-by-class scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return report, fmt.Errorf("shoebox/postgres: replay-by-class rows: %w", err)
+	}
+
+	for _, id := range ids {
+		report.Total++
+		// Pass the filter (empty means "all classes").
+		if err := p.replayClassified(ctx, queue, id, filter); err != nil {
+			report.addFailed(ReplayFailure{
+				ID: id, Queue: queue, FailureClass: filter, Err: err,
+			})
+			continue
+		}
+		report.addReplayed(ReplaySource{ID: id, OriginalQueue: queue, FailureClass: filter})
+	}
+	return report, nil
+}
+
+// postgresPlaceholders renders n numbered placeholders beginning at start,
+// e.g. postgresPlaceholders(3, 2) => "$3,$4".
+func postgresPlaceholders(start, n int) string {
+	parts := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		parts = append(parts, "$"+strconv.Itoa(start+i))
+	}
+	return strings.Join(parts, ",")
+}
+
+// ReplayIDs replays the explicit DLQ IDs in individual transactions and
+// reports per-ID outcomes.
+func (p *Postgres) ReplayIDs(ctx context.Context, queue string, ids []string) (ReplayReport, error) {
+	report := ReplayReport{Queue: queue}
+	for _, id := range ids {
+		report.Total++
+		if err := p.Replay(ctx, queue, id); err != nil {
+			report.addFailed(ReplayFailure{ID: id, Queue: queue, Err: err})
+			continue
+		}
+		report.addReplayed(ReplaySource{ID: id, OriginalQueue: queue})
+	}
+	return report, nil
+}
+
 // List returns up to `limit` dead messages from a queue (DLQ inspection).
 func (p *Postgres) List(ctx context.Context, queue string, limit int) ([]Message, error) {
 	rows, err := p.pool.Query(ctx,
-		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
+		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority, failure_class
 		 FROM shoebox_messages
 		 WHERE queue = $1 AND status = 'dead'
 		 ORDER BY dead_at DESC
@@ -731,7 +838,7 @@ func scanPostgresMessage(row interface{ Scan(...any) error }) (Message, error) {
 	if err := row.Scan(
 		&m.ID, &m.Payload, &m.Attempts, &m.MaxRetries,
 		&m.CreatedAt, &m.ScheduledAt, &m.DedupeKey, &metaBytes, &m.Error, &deadAt.val,
-		&m.Priority,
+		&m.Priority, &m.FailureClass,
 	); err != nil {
 		return m, err
 	}
@@ -742,6 +849,7 @@ func scanPostgresMessage(row interface{ Scan(...any) error }) (Message, error) {
 		}
 	}
 	m.DeadAt = deadAt.Time()
+	m.NormalizeClass()
 	return m, nil
 }
 

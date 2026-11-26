@@ -585,8 +585,8 @@ func TestSQLite_MigrationUpgradeFromV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version after upgrade = %d, want 4", version)
+	if version != 6 {
+		t.Fatalf("user_version after upgrade = %d, want 6", version)
 	}
 }
 

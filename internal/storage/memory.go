@@ -250,7 +250,113 @@ func (m *Memory) List(_ context.Context, queue string, limit int) ([]Message, er
 	}
 	out := make([]Message, limit)
 	copy(out, pending[:limit])
+	for i := range out {
+		out[i].NormalizeClass()
+	}
 	return out, nil
+}
+
+// ReplayByFailureClass runs one synchronized recovery round: every dead
+// message in queue's DLQ whose failure class matches class is moved back to
+// the source queue while m.mu is held for the whole scan-and-move, so the
+// candidate check and the move are one atomic transition. An empty class
+// matches every classification. When limit > 0 at most that many matching
+// candidates are moved; limit <= 0 means no cap. Non-matching messages are
+// never modified.
+func (m *Memory) ReplayByFailureClass(_ context.Context, queue string, class any, limitOpt ...int) (ReplayReport, error) {
+	limit := 0
+	if len(limitOpt) > 0 {
+		limit = limitOpt[0]
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	dlq := queue + ".dlq"
+	filter := coerceClass(class)
+	report := ReplayReport{Queue: queue, FailureClass: filter}
+
+	pending := m.queues[dlq]
+	kept := pending[:0]
+	now := time.Now().UTC()
+	moved := 0
+
+	for _, msg := range pending {
+		msg.NormalizeClass()
+		if !classMatches(msg.FailureClass, filter) {
+			kept = append(kept, msg)
+			report.addUnmatched(msg.ID)
+			continue
+		}
+		// Every class-matching entry is an examined candidate.
+		report.Total++
+		if limit > 0 && moved >= limit {
+			kept = append(kept, msg)
+			report.addDeferred(msg.ID)
+			continue
+		}
+		moved++
+		replayed := replayMessage(queue, msg, now)
+		m.queues[queue] = append(m.queues[queue], replayed)
+		m.dirty[queue] = true
+		m.statsFor(dlq).Processed++
+		report.addReplayed(ReplaySource{
+			ID: msg.ID, OriginalQueue: queue, FailureClass: msg.FailureClass,
+		})
+		report.ReplayedMessages = append(report.ReplayedMessages, replayed)
+	}
+	m.queues[dlq] = kept
+	if moved > 0 {
+		m.dirty[dlq] = true
+	}
+	return report, nil
+}
+
+// ReplayIDs atomically moves the given DLQ IDs back to queue. IDs that are
+// absent (or already moved by a concurrent round) are reported as failures
+// wrapping ErrEmpty; their (missing) DLQ state is naturally untouched.
+func (m *Memory) ReplayIDs(_ context.Context, queue string, ids []string) (ReplayReport, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	dlq := queue + ".dlq"
+	report := ReplayReport{Queue: queue}
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+
+	pending := m.queues[dlq]
+	kept := pending[:0]
+	now := time.Now().UTC()
+	found := make(map[string]struct{}, len(ids))
+
+	for _, msg := range pending {
+		msg.NormalizeClass()
+		if _, ok := wanted[msg.ID]; !ok {
+			kept = append(kept, msg)
+			continue
+		}
+		found[msg.ID] = struct{}{}
+		replayed := replayMessage(queue, msg, now)
+		m.queues[queue] = append(m.queues[queue], replayed)
+		m.dirty[queue] = true
+		m.statsFor(dlq).Processed++
+		report.Total++
+		report.addReplayed(ReplaySource{
+			ID: msg.ID, OriginalQueue: queue, FailureClass: msg.FailureClass,
+		})
+	}
+	m.queues[dlq] = kept
+	if len(found) > 0 {
+		m.dirty[dlq] = true
+	}
+	for _, id := range ids {
+		if _, ok := found[id]; ok {
+			continue
+		}
+		report.addFailed(ReplayFailure{ID: id, Queue: queue, Err: ErrEmpty})
+	}
+	return report, nil
 }
 
 // Reclaim transitions stale in-flight messages back to pending. For Memory

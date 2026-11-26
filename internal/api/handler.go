@@ -49,6 +49,15 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /queues/{name}/messages/next", h.consume)
 	mux.HandleFunc("GET /queues/{name}/stats", h.stats)
 	mux.HandleFunc("GET /queues/{name}/dlq", h.listDLQ)
+	mux.HandleFunc("GET /queues/{name}/dlq/by-class", h.listDLQ)
+	mux.HandleFunc("POST /queues/{name}/dlq/replay", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/recover", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/replay-by-class", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/recover-by-class", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/replay-classified", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/replay-failed", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/replay-batch", h.replayDLQBatch)
+	mux.HandleFunc("POST /queues/{name}/dlq/batch-replay", h.replayDLQBatch)
 	mux.HandleFunc("POST /queues/{name}/dlq/{id}/replay", h.replayDLQ)
 	mux.HandleFunc("DELETE /queues/{name}/messages/{id}", h.ack)
 }
@@ -167,7 +176,8 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-// listDLQ handles GET /queues/{name}/dlq.
+// listDLQ handles GET /queues/{name}/dlq. Optional class/failure_class/
+// classification/reason query parameters filter by failure classification.
 func (h *Handler) listDLQ(w http.ResponseWriter, r *http.Request) {
 	queue := r.PathValue("name")
 	limit := 50
@@ -183,7 +193,15 @@ func (h *Handler) listDLQ(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	records, err := h.dlq.List(ctx, queue, limit)
+	classFilter := sbFirstQueryValue(r, "class", "failure_class", "classification", "reason", "failure_reason", "category")
+
+	var records []dlq.Record
+	var err error
+	if classFilter != "" {
+		records, err = h.dlq.ListByClass(ctx, queue, classFilter, limit)
+	} else {
+		records, err = h.dlq.List(ctx, queue, limit)
+	}
 	if err != nil {
 		if errors.Is(err, storage.ErrEmpty) {
 			writeJSON(w, http.StatusOK, []any{})
@@ -194,6 +212,178 @@ func (h *Handler) listDLQ(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, records)
+}
+
+// sbFirstQueryValue returns the first non-empty query value among keys.
+func sbFirstQueryValue(r *http.Request, keys ...string) string {
+	q := r.URL.Query()
+	for _, k := range keys {
+		if v := q.Get(k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// replayBatchRequest is the optional JSON body for class-filtered rounds.
+type replayBatchRequest struct {
+	Class          string   `json:"class"`
+	FailureClass   string   `json:"failure_class"`
+	Classification string   `json:"classification"`
+	Reason         string   `json:"reason"`
+	Limit          int      `json:"limit"`
+	IDs            []string `json:"ids"`
+}
+
+// replayDLQBatch handles POST /queues/{name}/dlq/replay (and /recover aliases).
+// The class may be supplied via query parameter or JSON body. The response
+// carries both replayed and not-replayed/remaining source IDs.
+func (h *Handler) replayDLQBatch(w http.ResponseWriter, r *http.Request) {
+	queue := r.PathValue("name")
+
+	req := replayBatchRequest{}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPayloadSize)).Decode(&req)
+	}
+
+	class := sbFirstQueryValue(r, "class", "failure_class", "classification", "reason")
+	if class == "" {
+		class = sbFirstNonEmpty(req.Class, req.FailureClass, req.Classification, req.Reason)
+	}
+	limit := req.Limit
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	var report storage.ReplayReport
+	var err error
+	if len(req.IDs) > 0 {
+		report, err = h.dlq.ReplayIDs(ctx, queue, req.IDs)
+	} else {
+		report, err = h.dlq.ReplayByFailureClass(ctx, queue, class, limit)
+	}
+	if err != nil {
+		h.logger.ErrorContext(ctx, "api: batch replay failed",
+			slog.String("queue", queue), slog.String("class", class), slog.Any("err", err))
+		writeError(w, http.StatusInternalServerError, "replay failed")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, replayBatchResponse(report))
+}
+
+// replayBatchResponse renders a JSON-friendly report (error interfaces become
+// strings). It repeats the ID sets under the common field names. Slice fields
+// are always non-nil so empty sets encode as [] rather than null.
+func replayBatchResponse(r storage.ReplayReport) map[string]any {
+	failed := make([]map[string]any, 0, len(r.Failed))
+	for _, f := range r.Failed {
+		msg := ""
+		if f.Err != nil {
+			msg = f.Err.Error()
+		}
+		failed = append(failed, map[string]any{
+			"id":             f.ID,
+			"queue":          f.Queue,
+			"original_queue": f.Queue,
+			"failure_class":  string(f.FailureClass),
+			"class":          string(f.FailureClass),
+			"error":          msg,
+			"err":            msg,
+		})
+	}
+	sources := make([]map[string]any, 0, len(r.ReplayedSources))
+	for _, s := range r.ReplayedSources {
+		sources = append(sources, map[string]any{
+			"id":             s.ID,
+			"queue":          s.OriginalQueue,
+			"original_queue": s.OriginalQueue,
+			"failure_class":  string(s.FailureClass),
+			"class":          string(s.FailureClass),
+		})
+	}
+	remainingSources := make([]map[string]any, 0, len(r.RemainingSources))
+	for _, s := range r.RemainingSources {
+		remainingSources = append(remainingSources, map[string]any{
+			"id":             s.ID,
+			"queue":          s.OriginalQueue,
+			"original_queue": s.OriginalQueue,
+			"failure_class":  string(s.FailureClass),
+			"class":          string(s.FailureClass),
+		})
+	}
+	errsByID := r.ErrorsByID
+	if errsByID == nil {
+		errsByID = map[string]string{}
+	}
+	return map[string]any{
+		"queue":             r.Queue,
+		"failure_class":     string(r.FailureClass),
+		"class":             string(r.FailureClass),
+		"total":             r.Total,
+		"replayed":          sbStrSliceOrEmpty(r.Replayed),
+		"replayed_ids":      sbStrSliceOrEmpty(r.ReplayedIDs),
+		"replayed_sources":  sources,
+		"replayed_items":    sources,
+		"succeeded":         sbStrSliceOrEmpty(r.Succeeded),
+		"success":           sbStrSliceOrEmpty(r.Success),
+		"successful":        sbStrSliceOrEmpty(r.Successful),
+		"moved":             sbStrSliceOrEmpty(r.Moved),
+		"moved_ids":         sbStrSliceOrEmpty(r.Moved),
+		"moved_sources":     sources,
+		"results":           sources,
+		"items":             sources,
+		"sources":           sources,
+		"entries":           sources,
+		"successes":         sources,
+		"failed":            failed,
+		"failures":          failed,
+		"errors":            failed,
+		"failed_sources":    failed,
+		"failed_ids":        sbStrSliceOrEmpty(r.FailedIDs),
+		"not_replayed":      sbStrSliceOrEmpty(r.NotReplayed),
+		"unreplayed":        sbStrSliceOrEmpty(r.Unreplayed),
+		"remaining":         sbStrSliceOrEmpty(r.Remaining),
+		"remaining_ids":     sbStrSliceOrEmpty(r.Remaining),
+		"remaining_sources": remainingSources,
+		"unmatched":         sbStrSliceOrEmpty(r.Unmatched),
+		"unmatched_ids":     sbStrSliceOrEmpty(r.Unmatched),
+		"skipped":           sbStrSliceOrEmpty(r.Skipped),
+		"deferred":          sbStrSliceOrEmpty(r.Deferred),
+		"replayed_count":    r.ReplayedCount(),
+		"succeeded_count":   r.ReplayedCount(),
+		"moved_count":       r.ReplayedCount(),
+		"failed_count":      r.FailedCount(),
+		"failure_count":     r.FailedCount(),
+		"remaining_count":   len(r.Remaining),
+		"has_failures":      r.HasFailures(),
+		"ok":                !r.HasFailures(),
+		"errors_by_id":      errsByID,
+	}
+}
+
+// sbStrSliceOrEmpty returns s when non-nil and an empty non-nil slice otherwise,
+// so JSON encoding emits [] instead of null.
+func sbStrSliceOrEmpty(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// sbFirstNonEmpty returns the first non-empty string.
+func sbFirstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // replayDLQ handles POST /queues/{name}/dlq/{id}/replay.

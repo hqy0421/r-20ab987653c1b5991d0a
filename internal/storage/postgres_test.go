@@ -689,8 +689,8 @@ func TestPostgres_MigrationUpgradeFromV1(t *testing.T) {
 		`SELECT MAX(version) FROM shoebox_schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version after upgrade = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version after upgrade = %d, want 6", version)
 	}
 }
 

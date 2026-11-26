@@ -60,6 +60,7 @@ func New(opts Options) (*Queue, error) {
 	}
 
 	metrics := NewMetrics("", opts.MetricsRegistry)
+	classifier := firstRootClassifier(opts.ErrorClassifier, opts.Classifier, opts.ClassifyError)
 	q := &Queue{
 		b: broker.New(broker.Options{
 			Storage:          store,
@@ -67,6 +68,7 @@ func New(opts Options) (*Queue, error) {
 			Logger:           opts.Logger,
 			AckBatchSize:     opts.Batching.AckBatchSize,
 			AckFlushInterval: opts.Batching.AckFlushInterval,
+			Classifier:       classifier,
 			Dedupe: broker.DedupeOptions{
 				Policy:   broker.DedupePolicy(opts.Dedupe.Policy),
 				Capacity: opts.Dedupe.Capacity,

@@ -53,6 +53,16 @@ type Options struct {
 	// Batching enables broker acknowledgement batching. EnqueueBatch always
 	// uses transactional storage batching explicitly.
 	Batching BatchOptions
+
+	// ErrorClassifier optionally labels handler errors with a failure class
+	// before dead-lettering, enabling class-filtered recovery rounds. The
+	// aliases Classifier and ClassifyError accept the same function.
+	//
+	// Each field accepts either func(error) shoebox.FailureClass or
+	// func(error) string (and other class-returning func shapes).
+	ErrorClassifier any
+	Classifier      any
+	ClassifyError   any
 }
 
 // BatchOptions configures optional broker acknowledgement batching.

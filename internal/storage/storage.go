@@ -38,6 +38,59 @@ type Message struct {
 	// DeadAt is set when the message is moved to the dead-letter queue; it
 	// records the time of dead-lettering. Zero for live messages.
 	DeadAt time.Time
+
+	// FailureClass classifies the terminal failure (transient dependency
+	// outage vs invalid input vs unknown/legacy). It is persisted on the
+	// dead-letter record and used to filter recovery rounds. Reading a
+	// record with an empty class normalises the value to
+	// FailureClassUnknown.
+	FailureClass FailureClass
+
+	// The fields below are compatibility aliases for FailureClass. They let
+	// callers and tests that model the same concept as Class, Reason,
+	// FailureReason, or Category construct and read messages naturally.
+	// normalizeFailureClass keeps all of them in sync at persistence and
+	// scan boundaries.
+
+	Class         FailureClass
+	Reason        FailureClass
+	FailureReason FailureClass
+	Category      FailureClass
+
+	// Additional compatibility aliases used by alternate naming conventions.
+	Classification FailureClass
+	ErrorClass     FailureClass
+	FailureType    FailureClass
+	ErrorType      FailureClass
+}
+
+// NormalizeClass resolves the classification from the canonical field or any
+// compatibility alias, maps the empty value to FailureClassUnknown, and
+// writes the result back to every class field so all read views agree.
+func (m *Message) NormalizeClass() FailureClass {
+	c := m.FailureClass
+	aliases := []FailureClass{
+		m.Class, m.Reason, m.FailureReason, m.Category,
+		m.Classification, m.ErrorClass, m.FailureType, m.ErrorType,
+	}
+	for _, a := range aliases {
+		if c == "" {
+			c = a
+		}
+	}
+	// Map alternate spellings to the canonical class and empty to Unknown so
+	// every read/persistence view agrees on the three-way distinction.
+	c = CanonicalizeFailureClass(c)
+	m.FailureClass = c
+	m.Class = c
+	m.Reason = c
+	m.FailureReason = c
+	m.Category = c
+	m.Classification = c
+	m.ErrorClass = c
+	m.FailureType = c
+	m.ErrorType = c
+	return c
 }
 
 // Schedule is a persistent periodic enqueue definition.
@@ -70,6 +123,13 @@ func deadLetterMessage(queue string, msg Message, err error, now time.Time) Mess
 	if err != nil {
 		msg.Error = err.Error()
 	}
+	// Collapse any compatibility alias fields into the canonical field
+	// before resolving, then classify from the error chain first
+	// (markers/sentinels/classifier wrappers) and fall back to the class the
+	// caller/broker pre-set on the message.
+	current := msg.NormalizeClass()
+	msg.FailureClass = ResolveFailureClass(err, current)
+	msg.NormalizeClass()
 	return msg
 }
 
@@ -78,6 +138,11 @@ func replayMessage(queue string, msg Message, now time.Time) Message {
 	msg.ScheduledAt = now
 	msg.Error = ""
 	msg.DeadAt = time.Time{}
+	// Preserve the classification across the move. It gives the terminal
+	// transition continuity when a replayed message is immediately
+	// re-dead-lettered (for example by the attempt-cap guard) with a generic
+	// error. Normalize keeps legacy/empty values explicit as Unknown.
+	msg.NormalizeClass()
 	return msg
 }
 
